@@ -88,6 +88,24 @@ func TestMinMaxHeaderType(t *testing.T) {
 	qt.Assert(t, qt.Equals(stMax, stSyn))
 }
 
+func TestCongestionWindowFollowsDelay(t *testing.T) {
+	c := Conn{
+		congestionWindow: 2 * maxPayloadSize,
+		lastTimeDiff:     10_000,
+	}
+	c.updateCongestionWindow(maxPayloadSize)
+	qt.Assert(t, qt.Equals(c.congestionWindow, uint32(2*maxPayloadSize)))
+
+	c.lastTimeDiff = 20_000
+	c.updateCongestionWindow(maxPayloadSize)
+	qt.Assert(t, qt.IsTrue(c.congestionWindow > 2*maxPayloadSize))
+
+	c.lastTimeDiff = 220_000
+	c.updateCongestionWindow(maxPayloadSize)
+	qt.Assert(t, qt.IsTrue(c.congestionWindow < 2*maxPayloadSize))
+	qt.Assert(t, qt.IsTrue(c.congestionWindow >= maxPayloadSize))
+}
+
 func TestConnReadDeadline(t *testing.T) {
 	t.Parallel()
 	ls, _ := NewSocket("udp", "localhost:0")
