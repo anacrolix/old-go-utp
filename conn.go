@@ -20,8 +20,7 @@ type Conn struct {
 	lastTimeDiff     uint32
 	peerWndSize      uint32
 	cur_window       uint32
-	congestionWindow uint32
-	baseDelay        uint32
+	cc               congestionControl
 	connKey          connKey
 
 	// Data waiting to be Read.
@@ -250,8 +249,9 @@ func (c *Conn) addLatency(l time.Duration) {
 	}
 }
 
-// Ack our send with the given sequence number.
-func (c *Conn) ack(nr uint16) {
+// Ack our send with the given sequence number. Returns the payload bytes newly
+// acked.
+func (c *Conn) ack(nr uint16) (bytesAcked uint32) {
 	if !seqLess(c.lastAck, nr) {
 		// Already acked.
 		return
@@ -267,7 +267,7 @@ func (c *Conn) ack(nr uint16) {
 	latency, first := s.Ack()
 	if first {
 		c.cur_window -= s.payloadSize
-		c.updateCongestionWindow(s.payloadSize)
+		bytesAcked = s.payloadSize
 		c.updateCanWrite()
 		c.addLatency(latency)
 	}
@@ -282,15 +282,17 @@ func (c *Conn) ack(nr uint16) {
 		c.updateCanWrite()
 		c.lastAck++
 	}
+	return
 }
 
-func (c *Conn) ackTo(nr uint16) {
+func (c *Conn) ackTo(nr uint16) (bytesAcked uint32) {
 	if !seqLess(nr, c.seq_nr) {
 		return
 	}
 	for seqLess(c.lastAck, nr) {
-		c.ack(c.lastAck + 1)
+		bytesAcked += c.ack(c.lastAck + 1)
 	}
+	return
 }
 
 // Return the send state for the sequence number. Returns nil if there's no
@@ -326,6 +328,7 @@ func (c *Conn) ackSkipped(seqNr uint16) {
 	switch send.acksSkipped {
 	case 3, 60:
 		ackSkippedResends.Add(1)
+		c.onLoss(send, false)
 		send.resend()
 		send.resendTimer.Reset(c.resendTimeout() * time.Duration(send.numResends))
 	default:
@@ -355,12 +358,12 @@ func (c *Conn) processDelivery(h header, payload []byte) {
 	defer c.lazyDestroy()
 	c.assertHeader(h)
 	c.peerWndSize = h.WndSize
+	c.applyAcks(h)
 	if h.Timestamp == 0 {
 		c.lastTimeDiff = 0
 	} else {
 		c.lastTimeDiff = c.timestamp() - h.Timestamp
 	}
-	c.applyAcks(h)
 
 	if h.Type == stReset {
 		c.destroy(errors.New("peer reset"))
@@ -410,7 +413,8 @@ func (c *Conn) processDelivery(h header, payload []byte) {
 }
 
 func (c *Conn) applyAcks(h header) {
-	c.ackTo(h.AckNr)
+	windowLimited := c.cur_window+maxPayloadSize > c.cc.window
+	bytesAcked := c.ackTo(h.AckNr)
 	for _, ext := range h.Extensions {
 		switch ext.Type {
 		case extensionTypeSelectiveAck:
@@ -420,12 +424,16 @@ func (c *Conn) applyAcks(h header) {
 				if bitmask.BitIsSet(i) {
 					nr := h.AckNr + 2 + uint16(i)
 					// log.Printf("selectively acked %d", nr)
-					c.ack(nr)
+					bytesAcked += c.ack(nr)
 				} else {
 					c.ackSkipped(h.AckNr + 2 + uint16(i))
 				}
 			}
 		}
+	}
+	if bytesAcked != 0 {
+		c.cc.onAck(bytesAcked, h.TimestampDiff, windowLimited, time.Now())
+		c.updateCanWrite()
 	}
 }
 
@@ -564,43 +572,9 @@ func (c *Conn) String() string {
 }
 
 func (c *Conn) updateCanWrite() {
-	if c.congestionWindow == 0 {
-		c.congestionWindow = 2 * maxPayloadSize
-	}
 	c.canWrite.SetBool(c.synAcked &&
 		len(c.unackedSends) < maxUnackedSends &&
-		c.cur_window <= minUint32(c.peerWndSize, c.congestionWindow))
-}
-
-func (c *Conn) updateCongestionWindow(acked uint32) {
-	if acked == 0 || c.lastTimeDiff == 0 {
-		return
-	}
-	if c.baseDelay == 0 || c.lastTimeDiff < c.baseDelay {
-		c.baseDelay = c.lastTimeDiff
-		return
-	}
-	delay := c.lastTimeDiff - c.baseDelay
-	target := uint64(congestionTargetDelay / time.Microsecond)
-	window := uint64(c.congestionWindow)
-	if window == 0 {
-		window = 2 * maxPayloadSize
-	}
-	var change uint64
-	if delay < uint32(target) {
-		change = uint64(maxPayloadSize) * uint64(acked) * (target - uint64(delay)) / target / window
-		c.congestionWindow += uint32(change)
-	} else {
-		change = uint64(acked) * (uint64(delay) - target) / target
-		if change >= window-uint64(maxPayloadSize) {
-			c.congestionWindow = maxPayloadSize
-		} else {
-			c.congestionWindow = uint32(window - change)
-		}
-	}
-	if c.congestionWindow > maxCongestionWindow {
-		c.congestionWindow = maxCongestionWindow
-	}
+		c.cur_window <= minUint32(c.peerWndSize, c.cc.window))
 }
 
 func minUint32(a, b uint32) uint32 {
@@ -608,6 +582,12 @@ func minUint32(a, b uint32) uint32 {
 		return a
 	}
 	return b
+}
+
+// Shrinks the congestion window after a send is presumed lost.
+func (c *Conn) onLoss(s *send, timedOut bool) {
+	c.cc.onLoss(s.seqNr, c.seq_nr, timedOut)
+	c.updateCanWrite()
 }
 
 func (c *Conn) Write(p []byte) (n int, err error) {

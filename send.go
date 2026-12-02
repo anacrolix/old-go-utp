@@ -56,6 +56,7 @@ func (s *send) timeoutResend() {
 		return
 	}
 	rt := s.conn.resendTimeout()
+	s.conn.onLoss(s, true)
 	s.resend()
 	s.numResends++
 	s.resendTimer.Reset(rt * time.Duration(s.numResends))
